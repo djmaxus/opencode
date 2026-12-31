@@ -8,13 +8,14 @@ import { Location } from "@opencode/core/location"
 import { VcsJjPlugin } from "@opencode/core/plugin/vcs/jj"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Vcs } from "@opencode/core/vcs"
-import { MAX_TOTAL_PATCH_BYTES } from "@opencode/core/vcs/patch"
+import fc from "fast-check"
+import { emptyPatch, MAX_TOTAL_PATCH_BYTES } from "@opencode/core/vcs/patch"
 import { Workspace } from "@opencode/schema/workspace"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { FSUtil } from "@opencode/util/fs-util"
 import { AppProcess } from "@opencode/util/process"
 import { location } from "./fixture/location"
-import { withTempDir } from "./fixture/tmpdir"
+import { tmpdir, withTempDir } from "./fixture/tmpdir"
 import { it } from "./lib/effect"
 import { host } from "./plugin/host"
 
@@ -60,6 +61,69 @@ const withMarker = <A, E, R>(body: Effect.Effect<A, E, R>) =>
   )
 
 describe("Jujutsu provider contract", () => {
+  const suffix = fc.constantFrom("plain", "two words", "文件", "a b/c", "résumé", "[x]", "-dash", "🦊")
+  const line = fc.constantFrom("", "diff --git a/path b/path", "+++ hello", "--- old", "@@ -1 +2 @@", "λ", "\t ", "🦊")
+
+  it.live("keeps generated patches with their files across byte limits", () =>
+    withMarker(
+      Effect.gen(function* () {
+        let response = result()
+        const vcs = yield* activate(() => Effect.succeed(response))
+        const change = fc.record({ name: suffix, lines: fc.array(line, { minLength: 1, maxLength: 6 }) })
+        yield* Effect.promise(() =>
+          fc.assert(
+            fc.asyncProperty(fc.array(change, { minLength: 1, maxLength: 8 }), fc.nat(), async (changes, n) => {
+              const files = changes.map(({ name, lines }, i) => {
+                const file = `${i}-${name}.txt`
+                const patch = `diff --git a/${file} b/${file}\nnew file mode 100644\n--- /dev/null\n+++ b/${file}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((s) => `+${s}\n`).join("")}`
+                return { file, status: "added" as const, patch, additions: lines.length, deletions: 0 }
+              })
+              const header = files.map((f) => `A ${f.additions} 0 ${f.file}`).join("\0") + "\0\0"
+              const text = header + files.map((f) => f.patch).join("")
+              response = result(text)
+              expect(await Effect.runPromise(vcs.diff("working"))).toEqual(files)
+
+              const bytes = Buffer.from(text)
+              const headerSize = Buffer.byteLength(header)
+              const ends = files.map(
+                (_, i) =>
+                  headerSize +
+                  Buffer.byteLength(
+                    files
+                      .slice(0, i + 1)
+                      .map((f) => f.patch)
+                      .join(""),
+                  ),
+              )
+              // Bias some limits around the boundary where JJ's split sees the next patch header.
+              const fileIndex = n % ends.length
+              const boundaryPosition = ends[fileIndex]
+              // Test at positions -2 to +2 around the boundary to ensure patches are kept intact
+              const boundaryOffset = (n % 5) - 2
+              const boundary = boundaryPosition + boundaryOffset
+              const limit = Math.max(0, Math.min(bytes.length - 1, boundary))
+              response = { ...result("", true), stdout: bytes.subarray(0, limit) }
+              if (limit < headerSize) {
+                expect(await Effect.runPromise(Effect.flip(vcs.diff("working")))).toMatchObject({
+                  message: "Incomplete Jujutsu file list",
+                })
+                return
+              }
+              const rows = await Effect.runPromise(vcs.diff("working"))
+              expect(rows).toHaveLength(files.length)
+              for (const [i, { patch, ...file }] of files.entries()) {
+                expect(rows[i]).toMatchObject(file)
+                const complete = i < files.length - 1 && ends[i] + "diff --git a/".length <= limit
+                expect(rows[i].patch).toBe(complete ? patch : emptyPatch(file.file))
+              }
+            }),
+            { seed: 31122026, numRuns: Number(process.env.OPENCODE_JJ_FUZZ_RUNS ?? 300) },
+          ),
+        )
+      }),
+    ),
+  )
+
   it.live("never runs local JJ for a remote location with a matching host path", () =>
     withMarker(
       Effect.gen(function* () {
@@ -212,6 +276,77 @@ const referenceDiff = (dir: string, context: number) =>
     .text()
 
 describeJj("Jujutsu working change", () => {
+  const suffix = fc.constantFrom("plain", "two words", "文件", "a b/c", "résumé", "[x]", "-dash", "🦊")
+  const line = fc.constantFrom("", "diff --git a/path b/path", "+++ hello", "--- old", "@@ -1 +2 @@", "λ", "\t ", "🦊")
+
+  it.live("matches real JJ for generated working changes", () =>
+    Effect.promise(() => {
+      const contents = fc.array(line, { maxLength: 6 }).map((lines) => lines.join("\n"))
+      const change = fc.record({ name: suffix, before: fc.option(contents), after: fc.option(contents) })
+      return fc.assert(
+        fc.asyncProperty(
+          fc.boolean(),
+          fc.nat(12),
+          fc.array(change, { minLength: 1, maxLength: 8 }),
+          async (colocated, context, changes) => {
+            await using tmp = await tmpdir()
+            const dir = tmp.path
+            await $`jj git init ${colocated ? "--colocate" : "--no-colocate"} .`.cwd(dir).quiet()
+            const files = changes.map((entry, i) => {
+              // Keep different files from looking like copies or renames of each other.
+              const tag = (value: string | null) =>
+                value === null
+                  ? null
+                  : value === ""
+                    ? ""
+                    : value
+                        .split("\n")
+                        .map((line) => `f${i}:${line}`)
+                        .join("\n")
+              return { ...entry, file: `${i}-${entry.name}.txt`, before: tag(entry.before), after: tag(entry.after) }
+            })
+            const write = async (file: string, content: string) => {
+              const target = path.join(dir, file)
+              await fs.mkdir(path.dirname(target), { recursive: true })
+              await Bun.write(target, content)
+            }
+            for (const { file, before } of files) {
+              if (before !== null) await write(file, before)
+            }
+            await $`jj new`.cwd(dir).quiet()
+            for (const { file, before, after } of files) {
+              if (after !== null) await write(file, after)
+              else if (before !== null) await fs.unlink(path.join(dir, file))
+            }
+            const rows = await Effect.runPromise(
+              Effect.gen(function* () {
+                const vcs = yield* activate()
+                expect((yield* vcs.info()).provider).toBe("jj")
+                const rows = yield* vcs.diff("working", { context })
+                expect(yield* vcs.status()).toEqual(rows.map(({ patch, ...file }) => file))
+                return rows
+              }).pipe(provide(dir), Effect.scoped),
+            )
+            const expected = files
+              .filter((f) => f.before !== f.after)
+              .map(({ file, before, after }): { file: string; status: "added" | "deleted" | "modified" } => ({
+                file,
+                status: before === null ? "added" : after === null ? "deleted" : "modified",
+              }))
+            expect(rows.map(({ file, status }) => ({ file, status }))).toEqual(expected)
+            for (const row of rows) {
+              const header = row.patch.split("\n", 1)[0]
+              expect(header.startsWith("diff --git ")).toBeTrue()
+              expect(header.endsWith(` b/${row.file}`)).toBeTrue()
+            }
+            expect(rows.map((row) => row.patch).join("")).toBe(await referenceDiff(dir, context))
+          },
+        ),
+        { seed: 20261231, numRuns: Number(process.env.OPENCODE_JJ_REAL_FUZZ_RUNS ?? 12) },
+      )
+    }),
+  )
+
   it.live("leaves pending edits untouched until a review and respects JJ tracking rules", () =>
     withTempDir(({ path: dir }) =>
       Effect.gen(function* () {

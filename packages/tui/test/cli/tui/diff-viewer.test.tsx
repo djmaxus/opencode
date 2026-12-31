@@ -1,5 +1,6 @@
 /** @jsxImportSource @opentui/solid */
 import { afterAll, expect, test } from "bun:test"
+import fc from "fast-check"
 import { once } from "node:events"
 import { readdir } from "node:fs/promises"
 import path from "node:path"
@@ -2660,4 +2661,126 @@ test.each([160])("the sidebar source picker switches VCS sources at %i columns",
   } finally {
     viewer.app.renderer.destroy()
   }
+})
+
+const jjLine = fc.constantFrom("alpha", "two words", "λ", "[x]", "-dash", "  indented", "", "diff --git a/fake b/fake")
+const jjName = fc.constantFrom("a", "two words", "λ", "[x]", "-dash")
+const jjStatus = fc.constantFrom("added", "deleted", "modified")
+const jjPatchKind = fc.constantFrom("patch", "empty", "placeholder")
+const jjChange = fc.record({
+  name: jjName,
+  status: jjStatus,
+  kind: jjPatchKind,
+  lines: fc.array(jjLine, { maxLength: 2 }),
+})
+
+test("fuzzes generated JJ changes through the diff viewer", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.constantFrom("branch", "committed", "working", "turn"),
+      fc.boolean(),
+      fc.integer({ min: 60, max: 160 }),
+      fc.integer({ min: 20, max: 36 }),
+      fc.array(jjChange, { maxLength: 4 }),
+      async (source, single, width, height, changes) => {
+        const files = changes.map(({ name, status, kind, lines }, i) => {
+          const file = `f${i}-${name}.txt`
+          const marker = `sentinel_${i}`
+          // Sentinel marker for diff viewer testing; ensures unique file identification
+          const counts = { additions: 0, deletions: 0 }
+          let patch = ""
+          if (kind === "placeholder") {
+            patch = `Index: ${file}\n===========================================\n--- ${file}\t\n+++ ${file}\t\n`
+          } else if (kind === "empty") {
+            patch = `diff --git a/${file} b/${file}\nnew file mode 100644\n--- /dev/null\n+++ b/${file}\n@@ -0,0 +0,0 @@\n`
+          } else if (kind === "patch") {
+            if (status === "added") {
+              const rows = [marker, ...lines]
+              counts.additions = rows.length
+              patch = `diff --git a/${file} b/${file}\nnew file mode 100644\n--- /dev/null\n+++ b/${file}\n@@ -0,0 +1,${rows.length} @@\n${rows.map((line) => `+${line}`).join("\n")}\n`
+            } else if (status === "deleted") {
+              const rows = [marker, ...lines]
+              counts.deletions = rows.length
+              patch = `diff --git a/${file} b/${file}\ndeleted file mode 100644\n--- a/${file}\n+++ /dev/null\n@@ -1,${rows.length} +0,0 @@\n${rows.map((line) => `-${line}`).join("\n")}\n`
+            } else {
+              counts.additions = 1
+              counts.deletions = 1
+              const context = lines.map((line) => ` ${line}`)
+              patch = `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1,${lines.length + 1} +1,${lines.length + 1} @@\n${context.length ? `${context.join("\n")}\n` : ""}-old_${i}\n+${marker}\n`
+            }
+          }
+          return { file, patch, status, kind, ...counts }
+        })
+        const viewer = await renderDiffViewer(files, { provider: "jj", source, single, width, height })
+        try {
+          const turn = source === "turn"
+          expect(viewer.baseRequests).toHaveLength(0)
+          expect(viewer.writes).toHaveLength(0)
+          expect(viewer.mutationRequests).toHaveLength(0)
+          if (turn) {
+            expect(viewer.turnDiffRequests).toHaveLength(1)
+            expect(viewer.diffRequests).toHaveLength(0)
+            expect(viewer.vcsDiffInput()).toBeUndefined()
+          } else {
+            expect(viewer.diffRequests).toHaveLength(1)
+            expect(viewer.turnDiffRequests).toHaveLength(0)
+            // JJ provider normalizes non-turn sources to "working"
+            expect(viewer.vcsDiffInput()).toEqual({
+              location: session.location,
+              mode: "working",
+              context: "12",
+            })
+          }
+          const first = files[0]
+          if (first) {
+            const target = first.patch === "" ? "No patch available for this file." : first.file
+            await viewer.app.waitForFrame((frame) => frame.includes(target))
+            await viewer.app.flush()
+          }
+          let frame = viewer.app.captureCharFrame()
+          expect(frame).not.toContain("Could not load diff")
+          expect(frame).toContain(turn ? "Last turn" : "Current change")
+          if (!turn) expect(frame).toMatch(/Current change\s+·\s+@/)
+          expect(frame).toMatch(new RegExp(`0/${files.length}`))
+          if (files.length === 0) {
+            expect(frame).toContain("No changes to show")
+          } else {
+            expect(frame).not.toContain("No changes to show")
+            const tree = width >= 88
+            for (const [i, file] of files.entries()) {
+              expect(Boolean(viewer.app.renderer.root.findDescendantById(`diff-file-header-${i}`))).toBe(
+                !single || i === 0,
+              )
+              expect(Boolean(viewer.app.renderer.root.findDescendantById(`diff-file-row-${i}`))).toBe(tree)
+              if (tree) expect(frame).toContain(file.file)
+            }
+            for (const [i, file] of files.entries()) {
+              if (i > 0) viewer.app.mockInput.pressKey("n")
+              if (file.kind === "empty") {
+                await viewer.app.flush()
+              } else if (file.patch === "") {
+                await viewer.app.waitForFrame((f) => f.includes("No patch available for this file."))
+              } else if (file.patch.startsWith("Index:")) {
+                await viewer.app.flush()
+              } else {
+                await viewer.app.waitForFrame((f) => f.includes(`sentinel_${i}`))
+              }
+              await viewer.app.flush()
+              frame = viewer.app.captureCharFrame()
+              expect(frame).toContain(file.file)
+              expect(viewer.app.renderer.root.findDescendantById(`diff-file-header-${i}`)).toBeTruthy()
+              if (single && files.length > 0 && i === 0) {
+                expect(viewer.app.renderer.root.findDescendantById(`diff-file-header-${i}`)).toBeTruthy()
+              }
+            }
+            // Re-verify review count after navigation loop
+            expect(frame).toMatch(new RegExp(`0/${files.length}`))
+          }
+        } finally {
+          viewer.app.renderer.destroy()
+        }
+      },
+    ),
+    { seed: 20261231, numRuns: Number(process.env.OPENCODE_JJ_VIEW_FUZZ_RUNS ?? 50) },
+  )
 })
