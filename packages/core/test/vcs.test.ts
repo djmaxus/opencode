@@ -16,6 +16,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { State } from "@opencode/core/state"
 import { Vcs } from "@opencode/core/vcs"
 import { VcsGitPlugin } from "@opencode/core/plugin/vcs/git"
+import { VcsJjPlugin } from "@opencode/core/plugin/vcs/jj"
 import type { VcsDefinition, VcsDiffInput } from "@opencode/plugin/effect/vcs"
 import { FileSystem } from "@opencode/schema/filesystem"
 import { VcsEvent } from "@opencode/schema/vcs-event"
@@ -102,7 +103,232 @@ const provider = (input: Partial<VcsDefinition> = {}) =>
     ...input,
   }) satisfies VcsDefinition
 
+const registerJj = (lookup?: () => string) =>
+  Effect.gen(function* () {
+    const vcs = yield* Vcs.Service
+    const context = host()
+    yield* VcsJjPlugin.activate(
+      {
+        ...context,
+        vcs: { ...context.vcs, transform: vcs.transform, reload: vcs.reload },
+      },
+      lookup,
+    )
+    return vcs
+  })
+
+it.live("Jujutsu skips HOME workspaces, nearer repositories and missing executables", () =>
+  withTmp((directory) =>
+    Effect.gen(function* () {
+      const home = path.join(directory, "home")
+      const alias = path.join(directory, "alias")
+      const sub = path.join(home, "sub")
+      yield* Effect.promise(async () => {
+        await fs.mkdir(path.join(home, ".jj", "working_copy"), { recursive: true })
+        await fs.mkdir(sub)
+        await fs.symlink(home, alias, "junction")
+      })
+      const lookup = () => "jj"
+      expect(yield* VcsJjPlugin.discover(home, home, lookup)).toBeUndefined()
+      expect(yield* VcsJjPlugin.discover(sub, home, lookup)).toBeUndefined()
+      expect(yield* VcsJjPlugin.discover(path.join(alias, "sub"), home, lookup)).toBeUndefined()
+      expect(yield* VcsJjPlugin.discover(sub, alias, lookup)).toBeUndefined()
+      expect(yield* VcsJjPlugin.discover(sub, path.join(directory, "missing"), lookup)).toBeUndefined()
+      expect(yield* VcsJjPlugin.discover(sub, directory, () => null)).toBeUndefined()
+      expect(yield* VcsJjPlugin.discover(sub, directory, lookup)).toEqual({ root: home, directory: sub, jj: "jj" })
+      yield* Effect.promise(() => fs.mkdir(path.join(sub, ".hg")))
+      expect(yield* VcsJjPlugin.discover(sub, directory, lookup)).toBeUndefined()
+      yield* Effect.promise(() => fs.rename(path.join(sub, ".hg"), path.join(sub, ".git")))
+      expect(yield* VcsJjPlugin.discover(sub, directory, lookup)).toBeUndefined()
+    }).pipe(provide(directory)),
+  ),
+)
+
+it.live("Jujutsu declines a failed probe but surfaces bad reads and drops partial patches", () =>
+  withGit((directory) =>
+    Effect.gen(function* () {
+      yield* Effect.promise(() => fs.mkdir(path.join(directory, ".jj", "working_copy"), { recursive: true }))
+      const proc = yield* AppProcess.Service
+      const result = (text: string, stdoutTruncated = false, exitCode = 0) => ({
+        command: "jj",
+        exitCode,
+        stdout: Buffer.from(text),
+        stdoutTruncated,
+        stderr: Buffer.alloc(0),
+        stderrTruncated: false,
+      })
+      let reply = result("", false, 1)
+      const activate = registerJj(() => "jj").pipe(
+        Effect.provideService(AppProcess.Service, { ...proc, run: () => Effect.succeed(reply) }),
+      )
+      const fallback = yield* activate
+      expect((yield* fallback.info()).provider).toBe("git")
+      reply = result("")
+      const vcs = yield* activate
+      expect((yield* vcs.info()).provider).toBe("jj")
+      for (const [output, message] of [
+        [result("", false, 1), "Could not read the Jujutsu working copy"],
+        [result("A 1 0 f", true), "Incomplete Jujutsu file list"],
+        [result("bad\0\0"), "Invalid Jujutsu file status"],
+        [result("A 1 0 f\0\0garbage"), "Invalid Jujutsu patch"],
+        [result("A 1 0 x\ndiff --git a/y\0\0", true), "Jujutsu path contains a literal patch boundary"],
+      ] as const) {
+        reply = output
+        expect(yield* vcs.diff("working").pipe(Effect.flip)).toMatchObject({ message })
+      }
+      reply = result("A 1 0 sub/f\0\0diff --git a/sub/f b/sub/f\n+partial", true)
+      const [file] = yield* vcs.diff("working")
+      expect(file.file).toBe("f")
+      expect(file.patch).toContain("--- sub/f")
+      expect(file.patch).not.toContain("partial")
+      reply = result(
+        "A 1 0 a\ndiff --git fake\0A 1 0 b\0\0diff --git a/a\ndiff --git fake b/a\ndiff --git fake\n+one\ndiff --git a/b b/b\n+two\n",
+      )
+      const files = yield* vcs.diff("working")
+      expect(files[0].patch).toContain("+one")
+      expect(files[1].patch).toContain("+two")
+    }),
+    { scope: "sub" },
+  ),
+)
+
+const describeJj = Bun.which("jj") ? describe : describe.skip
+
+describeJj("Vcs Jujutsu", () => {
+  it.live("rejects a retargeted location before snapshotting the other workspace", () =>
+    withTmp((directory) => {
+      const alias = path.join(directory, "alias")
+      const first = path.join(directory, "first")
+      const second = path.join(directory, "second")
+      const revision = () => $`jj --ignore-working-copy log -r @ --no-graph -T commit_id`.cwd(second).text()
+      return Effect.gen(function* () {
+        yield* Effect.promise(async () => {
+          await $`jj git init --no-colocate ${first}`.quiet()
+          await $`jj git init --no-colocate ${second}`.quiet()
+          await fs.symlink(first, alias, "junction")
+        })
+        const vcs = yield* registerJj()
+        expect((yield* vcs.info()).provider).toBe("jj")
+        yield* Effect.promise(async () => {
+          const sub = path.join(first, "sub")
+          await fs.mkdir(sub)
+          await fs.unlink(alias)
+          await fs.symlink(sub, alias, "junction")
+        })
+        expect(yield* vcs.diff("working").pipe(Effect.flip)).toMatchObject({ message: "Jujutsu workspace changed" })
+        const before = yield* Effect.promise(revision)
+        yield* Effect.promise(async () => {
+          await fs.writeFile(path.join(second, "not-ours"), "unrelated")
+          await fs.unlink(alias)
+          await fs.symlink(second, alias, "junction")
+        })
+        expect(yield* vcs.status()).toEqual([])
+        expect(yield* vcs.diff("working").pipe(Effect.flip)).toMatchObject({ message: "Jujutsu workspace changed" })
+        expect(yield* Effect.promise(revision)).toBe(before)
+      }).pipe(provide(alias))
+    }),
+  )
+
+  it.live("preserves paths, prefixes and lines regardless of user diff settings", () =>
+    withTmp((directory) =>
+      Effect.gen(function* () {
+        const file = "long name ".repeat(10) + "file"
+        const line = "long line ".repeat(20) + "end"
+        yield* Effect.promise(async () => {
+          await $`jj git init --no-colocate .`.cwd(directory).quiet()
+          await $`jj config set --repo ui.log-word-wrap true`.cwd(directory).quiet()
+          await $`jj config set --repo diff.git.show-path-prefix false`.cwd(directory).quiet()
+          await fs.writeFile(path.join(directory, file), line + "\n")
+        })
+        const vcs = yield* registerJj()
+        const [diff] = yield* vcs.diff("working")
+        expect(diff.file).toBe(file)
+        expect(diff.patch).toStartWith(`diff --git a/${file} b/${file}\n`)
+        expect(diff.patch).toContain(`+${line}`)
+      }).pipe(provide(directory)),
+    ),
+  )
+
+  it.live("prefers the colocated working change, scoped to the location, without reading the index", () =>
+    withGit(
+      (directory) =>
+        Effect.gen(function* () {
+          const sub = path.join(directory, "sub")
+          yield* Effect.promise(async () => {
+            await $`jj git init --colocate .`.cwd(directory).quiet()
+            await fs.writeFile(path.join(sub, "file name"), "one\ntwo\nthree\n")
+            await fs.writeFile(path.join(sub, "gone"), "old\n")
+            await $`jj new`.cwd(directory).quiet()
+            await fs.writeFile(path.join(sub, "file name"), "one\nnew\nthree\n")
+            await fs.rm(path.join(sub, "gone"))
+            await fs.writeFile(path.join(sub, "fresh"), "added\n")
+            await fs.writeFile(path.join(directory, "outside"), "hidden\n")
+          })
+          const vcs = yield* registerJj()
+          expect(yield* vcs.info()).toEqual({ provider: "jj", branch: {} })
+          const files = yield* vcs.diff("working", { context: 0 })
+          expect(files.map(({ patch, ...item }) => item)).toEqual([
+            { file: "file name", status: "modified", additions: 1, deletions: 1 },
+            { file: "fresh", status: "added", additions: 1, deletions: 0 },
+            { file: "gone", status: "deleted", additions: 0, deletions: 1 },
+          ])
+          expect(files[0].patch).toContain("-two\n+new")
+          expect(files[0].patch).not.toContain(" three")
+          expect(files[1].patch).toContain("+added")
+          expect(files[2].patch).toContain("-old")
+          expect(yield* vcs.status()).toEqual(files.map(({ patch, ...item }) => item))
+          expect(yield* vcs.diff("branch", { context: 0 })).toEqual(files)
+          expect(yield* vcs.diff("committed").pipe(Effect.flip)).toMatchObject({ _tag: "Vcs.DiffError" })
+          expect(yield* vcs.diff("branch", { base: "main" }).pipe(Effect.flip)).toMatchObject({ _tag: "Vcs.DiffError" })
+          yield* Effect.promise(async () => {
+            await $`jj new`.cwd(directory).quiet()
+          })
+          expect(yield* vcs.diff("working")).toEqual([])
+        }),
+      { scope: "sub" },
+    ),
+  )
+
+  it.live("uses the merged parents of @ in a non-colocated workspace", () =>
+    withTmp((directory) =>
+      Effect.gen(function* () {
+        yield* Effect.promise(async () => {
+          await $`jj git init --no-colocate .`.cwd(directory).quiet()
+          await fs.writeFile(path.join(directory, "left"), "one")
+          await $`jj bookmark create left -r @`.cwd(directory).quiet()
+          await $`jj new 'root()'`.cwd(directory).quiet()
+          await fs.writeFile(path.join(directory, "right"), "two")
+          await $`jj new left @`.cwd(directory).quiet()
+          await fs.writeFile(path.join(directory, "both"), "three")
+        })
+        const vcs = yield* registerJj()
+        expect(yield* vcs.status()).toEqual([{ file: "both", status: "added", additions: 1, deletions: 0 }])
+        expect((yield* vcs.diff("working"))[0].patch).toContain("+three")
+      }).pipe(provide(directory)),
+    ),
+  )
+})
+
 describe.concurrent("Vcs", () => {
+  it.live("does not replace a nearer Git provider with an enclosing JJ workspace", () =>
+    withTmp((directory) => {
+      const sub = path.join(directory, "nested")
+      return Effect.gen(function* () {
+        yield* Effect.promise(async () => {
+          await fs.mkdir(path.join(directory, ".jj", "working_copy"), { recursive: true })
+          await initGit(sub)
+        })
+        const vcs = yield* Vcs.Service
+        const context = host()
+        yield* VcsGitPlugin.Plugin.effect({
+          ...context,
+          vcs: { ...context.vcs, transform: vcs.transform, reload: vcs.reload },
+        })
+        yield* registerJj()
+        expect((yield* vcs.info()).provider).toBe("git")
+      }).pipe(provide(sub, { git: true }))
+    }),
+  )
   it.live("routes initialization through the requested provider before a repository exists", () =>
     withTmp((directory) =>
       Effect.gen(function* () {
@@ -494,6 +720,34 @@ describe.concurrent("Vcs", () => {
         }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
       }),
     ),
+  )
+
+  synthetic.effect("publishes branch updates when a branchless provider activates or detaches", () =>
+    Effect.gen(function* () {
+      const vcs = yield* Vcs.Service
+      const bus = yield* Bus.Service
+      expect(yield* vcs.info()).toEqual({ branch: {} })
+      const observed: (string | undefined)[] = []
+      yield* Effect.acquireRelease(
+        bus.listen((event) => {
+          if (event.type !== VcsEvent.BranchUpdated.type) return Effect.void
+          return vcs.info().pipe(Effect.map((info) => void observed.push(info.provider)))
+        }),
+        (unsubscribe) => unsubscribe,
+      )
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* vcs.transform((editor) => {
+            editor.add(provider({ info: () => Effect.succeed({ branch: {} }) }))
+            editor.default.set("custom")
+          })
+          expect(observed).toEqual(["custom"])
+          yield* vcs.reload()
+          expect(observed).toEqual(["custom"])
+        }),
+      )
+      expect(observed).toEqual(["custom", undefined])
+    }),
   )
 
   synthetic.effect("keeps branch streams current when listeners change the selected provider", () =>

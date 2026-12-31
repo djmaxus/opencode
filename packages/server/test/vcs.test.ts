@@ -10,6 +10,94 @@ import { startServer } from "./fixture/server"
 import { serveRoutes } from "./fixture/routes"
 import { ServerFetch } from "../src/fetch"
 
+const describeJj = Bun.which("jj") ? describe : describe.skip
+
+describeJj("Jujutsu review", () => {
+  it.live("serves @ without Git metadata and returns an error for unsupported comparisons", () =>
+    Effect.gen(function* () {
+      const tmp = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-vcs-jj-")))
+      const repo = path.join(tmp.path, "repo")
+      yield* Effect.promise(async () => {
+        await $`jj git init --no-colocate ${repo}`.quiet()
+        await Bun.write(path.join(repo, "first.txt"), "before the first commit\n")
+      })
+      const server = yield* serveRoutes({
+        database: { path: ":memory:" },
+        config: { directory: path.join(tmp.path, "config") },
+        fs: { filewatcher: false },
+        models: { fetch: false },
+      })
+      yield* server.pluginsLoaded(repo)
+      const get = (route: string, status = 200) =>
+        Effect.promise(async () => {
+          const url = new URL(`/api/vcs${route}`, "http://opencode.local")
+          url.searchParams.set("location[directory]", repo)
+          const response = await server.fetch(url)
+          expect(response.status).toBe(status)
+          return response.json()
+        })
+      expect((yield* get("")).data).toEqual({ provider: "jj", branch: {} })
+      expect((yield* get("/base")).data).toBeNull()
+      expect((yield* get("/branch")).data).toEqual([])
+      const file = { file: "first.txt", status: "added", additions: 1, deletions: 0 }
+      expect((yield* get("/status")).data).toEqual([file])
+      const working = (yield* get("/diff?mode=working&context=0")).data
+      expect(working).toHaveLength(1)
+      expect(working[0]).toMatchObject(file)
+      expect(working[0].patch).toContain("+before the first commit")
+      expect((yield* get("/diff?mode=branch&context=0")).data).toEqual(working)
+      for (const query of ["mode=committed", "mode=branch&base=main", "mode=working&base=main"]) {
+        expect(yield* get(`/diff?${query}`, 503)).toMatchObject({
+          _tag: "ServiceUnavailableError",
+          service: "vcs",
+          message: "Jujutsu only supports reviewing the current change",
+        })
+      }
+      yield* Effect.promise(async () => {
+        await $`jj new`.cwd(repo).quiet()
+      })
+      expect((yield* get("/diff?mode=working&context=0")).data).toEqual([])
+      expect((yield* get("/status")).data).toEqual([])
+    }),
+  )
+
+  it.live("loads the built-in provider and reads a changed image from a nested location", () =>
+    Effect.gen(function* () {
+      const tmp = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-vcs-jj-")))
+      const repo = path.join(tmp.path, "repo")
+      const sub = path.join(repo, "sub")
+      const image = Buffer.from("89504e470d0a1a0a00", "hex")
+      yield* Effect.promise(async () => {
+        await $`jj git init --colocate ${repo}`.quiet()
+        await Bun.write(path.join(sub, "sub/logo.png"), "wrong file")
+        await $`jj new`.cwd(repo).quiet()
+        await Bun.write(path.join(sub, "logo.png"), image)
+      })
+      const server = yield* serveRoutes({
+        database: { path: ":memory:" },
+        config: { directory: path.join(tmp.path, "config") },
+        fs: { filewatcher: false },
+        models: { fetch: false },
+      })
+      yield* server.pluginsLoaded(sub)
+      const url = new URL("/api/vcs", "http://opencode.local")
+      url.searchParams.set("location[directory]", sub)
+      const info = yield* Effect.promise(() => server.fetch(url).then((r) => r.json()))
+      expect(info.data.provider).toBe("jj")
+      url.pathname = "/api/vcs/diff"
+      url.searchParams.set("mode", "working")
+      const diff = yield* Effect.promise(() => server.fetch(url).then((r) => r.json()))
+      expect(diff.data).toHaveLength(1)
+      expect(diff.data[0].patch).toContain("diff --git a/sub/logo.png b/sub/logo.png")
+      url.pathname = `/api/fs/read/${diff.data[0].file}`
+      url.searchParams.delete("mode")
+      const preview = yield* Effect.promise(() => server.fetch(url))
+      expect(preview.status).toBe(200)
+      expect(Buffer.from(yield* Effect.promise(() => preview.arrayBuffer()))).toEqual(image)
+    }),
+  )
+})
+
 it.live(
   "initializes Git in a markerless project and refreshes its location",
   () =>
