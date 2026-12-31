@@ -86,6 +86,7 @@ const DIFF_SOURCES = {
 } satisfies Record<DiffMode, { label: string; description: string }>
 
 const VCS_SOURCES = ["branch", "committed", "working"] as const
+const JJ_SOURCE = { label: "Current change", description: "@ against its parents" }
 
 const needsBase = (mode: DiffMode) => mode === "branch" || mode === "committed"
 
@@ -102,9 +103,9 @@ function DiffViewer(props: {
     bases: Record<string, string>
   }>("review", { initial: { bases: {} } })
   const sessionID = () => props.sessionID
-  const sources = (): readonly DiffMode[] => (sessionID() ? [...VCS_SOURCES, "turn"] : VCS_SOURCES)
   const initialMode = props.initialMode ?? memory.source ?? config.data.diffs?.source ?? "branch"
-  const [mode, setMode] = createSignal(sources().includes(initialMode) ? initialMode : "branch")
+  const [preferred, setMode] = createSignal(initialMode)
+  const [localMode, setLocalMode] = createSignal<DiffMode>()
   const location = createMemo(
     () => {
       const id = sessionID()
@@ -115,9 +116,24 @@ function DiffViewer(props: {
     undefined,
     { equals: (a, b) => a.directory === b.directory },
   )
-  const baseKey = createMemo(() =>
-    JSON.stringify([locationKey(location()), props.context.data.location.vcs.info(location())?.branch.current]),
+  const info = () => props.context.data.location.vcs.info(location())
+  const [discovery] = createResource(
+    () => !info() && location(),
+    (target) => props.context.data.location.vcs.sync(target).catch(() => {}),
   )
+  const provider = createMemo(() => info()?.provider)
+  const jj = () => provider() === "jj"
+  const canCompare = () => !!info() && !jj()
+  const sources = (): readonly DiffMode[] => {
+    const vcs: readonly DiffMode[] = canCompare() ? VCS_SOURCES : ["working"]
+    return sessionID() ? [...vcs, "turn"] : vcs
+  }
+  // Keep choices local until branch comparison is available.
+  const mode = createMemo(() => {
+    const source = canCompare() ? preferred() : (localMode() ?? preferred())
+    return sources().includes(source) ? source : sources()[0]
+  })
+  const baseKey = createMemo(() => JSON.stringify([locationKey(location()), info()?.branch.current]))
   const selectedBase = () => memory.bases[baseKey()]
   // Mode changes share the same lazy base lookup until this viewer is closed.
   const bases = new Map<string, ReturnType<Plugin.Context["client"]["vcs"]["base"]>>()
@@ -135,13 +151,14 @@ function DiffViewer(props: {
   const diffInput = createMemo(() => {
     const current = mode()
     const id = sessionID()
-    if (current === "turn" && id) return { mode: current, sessionID: id }
-    const vcs = current === "turn" ? "branch" : current
+    if (current === "turn") return id ? { mode: current, sessionID: id } : false
+    if (discovery.loading) return false
     return {
-      mode: vcs,
+      mode: current,
+      provider: provider(),
       location: location(),
       key: baseKey(),
-      selected: needsBase(vcs) ? selectedBase() : undefined,
+      selected: needsBase(current) ? selectedBase() : undefined,
     }
   })
   const [diff, { refetch }] = createResource(diffInput, async (input) => {
@@ -178,13 +195,14 @@ function DiffViewer(props: {
     return status
   })
   const sourceBase = () => {
+    if (!canCompare()) return
     const ref = selectedBase()
     return ref ? { name: ref, ref } : reportedBases().get(baseKey())
   }
   const result = () => (diff.error || diff.loading ? undefined : diff())
   const sourceDetail = () => {
     if (mode() === "turn") return diff.error ? "Diff unavailable" : undefined
-    if (mode() === "working") return "vs HEAD"
+    if (mode() === "working") return jj() ? "@" : canCompare() ? "vs HEAD" : undefined
     if (diff.error) return "Base or diff unavailable"
     if (!result()) return "Resolving diff…"
     const base = result()?.base
@@ -195,9 +213,10 @@ function DiffViewer(props: {
     <DiffViewerContent
       context={props.context}
       files={result()?.files ?? []}
-      loading={diff.loading}
+      loading={!diffInput() || diff.loading}
       error={diff.error}
       mode={mode()}
+      jj={jj()}
       sources={sources()}
       sourceDetail={sourceDetail()}
       sourceBase={sourceBase()}
@@ -214,6 +233,7 @@ function DiffViewer(props: {
       }}
       onClose={props.onClose}
       onSwitchSource={(mode) => {
+        if (!canCompare()) return setLocalMode(mode)
         updateMemory((draft) => {
           draft.source = mode
         })
@@ -310,6 +330,7 @@ export function DiffViewerContent(props: {
   loading?: boolean
   error?: unknown
   mode: DiffMode
+  jj?: boolean
   sources: readonly DiffMode[]
   sourceDetail?: string
   sourceBase?: Pick<Vcs.Base, "name" | "ref"> | null
@@ -340,6 +361,7 @@ export function DiffViewerContent(props: {
   // Cards are inset from the pane edges; the gaps between them run edge to edge.
   const inset = () => (compact() ? 0 : FULL_INSET)
   const mode = () => props.mode
+  const sourceInfo = (source: DiffMode) => (props.jj && source === "working" ? JJ_SOURCE : DIFF_SOURCES[source])
   const [fileTreeEnabled, setFileTreeEnabled] = createSignal(props.preferences?.tree ?? true)
   const showFileTree = createMemo(() => !compact() && showDiffViewerFileTree(fileTreeEnabled(), files().length))
   const [singlePatch, setSinglePatch] = createSignal(props.preferences?.single ?? false)
@@ -791,15 +813,15 @@ export function DiffViewerContent(props: {
         options={[
           ...props.sources.map((source) => ({
             value: source,
-            title: DIFF_SOURCES[source].label,
-            titleView: DIFF_SOURCES[source].label.padEnd(11),
-            description: DIFF_SOURCES[source].description,
+            title: sourceInfo(source).label,
+            titleView: sourceInfo(source).label.padEnd(props.jj ? 14 : 11),
+            description: sourceInfo(source).description,
             onSelect() {
               dialog.clear()
               props.onSwitchSource(source)
             },
           })),
-          ...(props.onChooseBase
+          ...(props.sources.includes("branch") && props.onChooseBase
             ? [
                 {
                   title: "Base",
@@ -889,7 +911,7 @@ export function DiffViewerContent(props: {
               flexShrink={0}
               wrapMode="none"
             >
-              {DIFF_SOURCES[mode()].label}
+              {sourceInfo(mode()).label}
             </text>
             <Show when={props.sourceDetail}>
               <text fg={theme.text.muted} selectable={false} flexGrow={1} minWidth={0} wrapMode="none" truncate>
@@ -945,7 +967,7 @@ export function DiffViewerContent(props: {
                   expandedNodes={expandedFileNodes()}
                   onRowClick={clickFileTreeRow}
                   onFileContextMenu={openFileMenu}
-                  source={DIFF_SOURCES[mode()].label}
+                  source={sourceInfo(mode()).label}
                   sourceDetail={props.sourceDetail}
                   onSwitchSource={openSwitchDiffDialog}
                   footer={<HelpShortcut />}

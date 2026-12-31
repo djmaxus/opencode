@@ -250,6 +250,150 @@ test("the turn source diffs the session's last turn without resolving a base", a
   }
 })
 
+test("cold Jujutsu info resolves before a committed base lookup", async () => {
+  const pending = Promise.withResolvers<string>()
+  const viewer = await renderDiffViewer(hunkDiff, { source: "committed", sync: () => pending.promise, pending: true })
+  try {
+    expect(viewer.baseRequests).toHaveLength(0)
+    expect(viewer.diffRequests).toHaveLength(0)
+    viewer.app.mockInput.pressKey("d")
+    await viewer.app.waitForFrame((frame) => frame.includes("Diff source") && frame.includes("Uncommitted"))
+    viewer.app.mockInput.pressEnter()
+    await viewer.app.waitForFrame((frame) => !frame.includes("Diff source"))
+    pending.resolve("jj")
+    await viewer.app.waitForFrame((frame) => frame.includes("Current change · @") && frame.includes("const first"))
+    expect(viewer.baseRequests).toHaveLength(0)
+    expect(viewer.diffRequests).toHaveLength(1)
+    viewer.setProvider("git")
+    await viewer.app.waitForFrame((frame) => frame.includes("Committed · vs v2") && frame.includes("const first"))
+    expect(viewer.vcsDiffInput()).toMatchObject({ mode: "committed", base: "refs/heads/v2" })
+  } finally {
+    viewer.app.renderer.destroy()
+  }
+})
+
+test("delayed Git discovery loads committed directly without a JJ working fallback", async () => {
+  const pending = Promise.withResolvers<string>()
+  const viewer = await renderDiffViewer(hunkDiff, { source: "committed", sync: () => pending.promise, pending: true })
+  try {
+    expect(viewer.baseRequests).toHaveLength(0)
+    expect(viewer.diffRequests).toHaveLength(0)
+    pending.resolve("git")
+    await viewer.app.waitForFrame((frame) => frame.includes("Committed · vs v2") && frame.includes("const first"))
+    expect(viewer.diffRequests).toHaveLength(1)
+    expect(viewer.vcsDiffInput()).toMatchObject({ mode: "committed", base: "refs/heads/v2" })
+  } finally {
+    viewer.app.renderer.destroy()
+  }
+})
+
+test("cold Jujutsu Last turn stays usable without branch choices during discovery", async () => {
+  const pending = Promise.withResolvers<string>()
+  const viewer = await renderDiffViewer(hunkDiff, { source: "turn", sync: () => pending.promise, height: 30 })
+  try {
+    await viewer.app.waitForFrame((frame) => frame.includes("Last turn") && frame.includes("const first"))
+    viewer.app.mockInput.pressKey("d")
+    await viewer.app.waitForFrame((frame) => frame.includes("Diff source"))
+    expect(viewer.app.captureCharFrame()).not.toMatch(/Committed|Base|Branch/)
+    pending.resolve("jj")
+    await viewer.app.waitForFrame((frame) => frame.includes("Current change"))
+    expect(viewer.app.captureCharFrame()).not.toMatch(/Committed|Base|Branch/)
+    expect(viewer.turnDiffRequests).toHaveLength(1)
+    expect(viewer.baseRequests).toHaveLength(0)
+  } finally {
+    viewer.app.renderer.destroy()
+  }
+})
+
+test("failed JJ discovery falls back to working without querying a base", async () => {
+  const viewer = await renderDiffViewer(hunkDiff, {
+    source: "committed",
+    sync: () => Promise.reject(new Error("unavailable")),
+    height: 30,
+  })
+  try {
+    await viewer.app.waitForFrame((frame) => frame.includes("const first"))
+    expect(viewer.baseRequests).toHaveLength(0)
+    expect(viewer.vcsDiffInput()).toMatchObject({ mode: "working" })
+    viewer.app.mockInput.pressKey("d")
+    await viewer.app.waitForFrame((frame) => frame.includes("Diff source") && frame.includes("Last turn"))
+    expect(viewer.app.captureCharFrame()).not.toMatch(/Committed|Base|Branch/)
+  } finally {
+    viewer.app.renderer.destroy()
+  }
+})
+
+test("working diff reloads across Git and JJ and hg on the same branch", async () => {
+  let name = "git"
+  const viewer = await renderDiffViewer(hunkDiff, {
+    source: "working",
+    diffResponse: async () => {
+      return json({
+        location: session.location,
+        data: [{ ...hunkDiff[0], patch: hunkDiff[0].patch.replace("first", name) }],
+      })
+    },
+  })
+  try {
+    for (const provider of ["git", "jj", "hg", "git"]) {
+      name = provider
+      viewer.setProvider(provider)
+      await viewer.app.waitForFrame((frame) => frame.includes(`const ${provider} =`))
+      expect(viewer.vcsDiffInput()).toEqual({ location: session.location, mode: "working", context: "12" })
+    }
+    expect(viewer.baseRequests).toHaveLength(0)
+  } finally {
+    viewer.app.renderer.destroy()
+  }
+})
+
+test("Jujutsu reviews @ without a base and keeps the session turn available", async () => {
+  const viewer = await renderDiffViewer(hunkDiff, { provider: "jj", source: "committed", height: 30 })
+  try {
+    expect(viewer.vcsDiffInput()).toEqual({ location: session.location, mode: "working", context: "12" })
+    expect(viewer.baseRequests).toHaveLength(0)
+    expect(viewer.app.captureCharFrame()).toContain("Current change · @")
+    viewer.app.mockInput.pressKey("d")
+    await viewer.app.waitForFrame((frame) => frame.includes("Diff source") && frame.includes("Last turn"))
+    const frame = viewer.app.captureCharFrame()
+    expect(frame).not.toMatch(/Committed|Uncommitted|Base|HEAD/)
+    viewer.app.mockInput.pressArrow("down")
+    viewer.app.mockInput.pressEnter()
+    await viewer.app.waitForFrame((frame) => frame.includes("Last turn") && !frame.includes("Diff source"))
+    expect(viewer.turnDiffRequests).toHaveLength(1)
+    expect(viewer.diffRequests).toHaveLength(1)
+    viewer.setProvider("git")
+    await viewer.app.waitForFrame((frame) => frame.includes("Committed · vs v2"))
+  } finally {
+    viewer.app.renderer.destroy()
+  }
+})
+
+test("moving between Git and JJ restores the Git review source without persisting the fallback", async () => {
+  const viewer = await renderDiffViewer(hunkDiff, { source: "committed", height: 30, initialRoute: { type: "home" } })
+  try {
+    viewer.setProvider("jj")
+    await viewer.app.waitForFrame((frame) => frame.includes("Current change · @") && frame.includes("const first"))
+    expect(viewer.vcsDiffInput()).toEqual({ location: { directory: "/repo/default" }, mode: "working", context: "12" })
+    viewer.app.mockInput.pressKey("d")
+    await viewer.app.waitForFrame((frame) => frame.includes("Diff source"))
+    expect(viewer.app.captureCharFrame()).not.toMatch(/Last turn|Base|Committed|Uncommitted/)
+    viewer.app.mockInput.pressEnter()
+    await viewer.app.waitForFrame((frame) => !frame.includes("Diff source"))
+    viewer.setProvider("git")
+    await viewer.app.waitForFrame((frame) => frame.includes("Committed · vs v2") && frame.includes("const first"))
+    expect(viewer.vcsDiffInput()).toMatchObject({ mode: "committed", base: "refs/heads/v2" })
+    expect(viewer.baseRequests).toHaveLength(1)
+    viewer.commands.get("diff.close")!.run()
+    await viewer.app.waitFor(() => viewer.current().type === "home")
+    viewer.commands.get("diff.open")!.run()
+    await viewer.app.waitForFrame((frame) => frame.includes("Committed · vs v2") && frame.includes("const first"))
+    expect(viewer.writes).toHaveLength(0)
+  } finally {
+    viewer.app.renderer.destroy()
+  }
+})
+
 test("the turn source refreshes only when the session finishes a turn", async () => {
   const viewer = await renderDiffViewer(hunkDiff, { source: "turn" })
   try {
@@ -1962,6 +2106,8 @@ async function renderDiffViewer(
     keybinds?: TuiKeybind.KeybindOverrides
     kittyKeyboard?: boolean
     source?: "branch" | "committed" | "working" | "turn"
+    provider?: string
+    sync?: () => Promise<string>
     base?: typeof baseFixture | null
     open?: boolean
     pending?: boolean
@@ -1975,6 +2121,7 @@ async function renderDiffViewer(
   const [current, setCurrent] = createSignal<Route>(options.initialRoute ?? startRoute)
   const [sessionLocation, setSessionLocation] = createSignal(session.location)
   const [branch, setBranch] = createSignal("feature")
+  const [provider, setProvider] = createSignal(options.sync ? undefined : (options.provider ?? "git"))
   const [sessionStatus, setSessionStatus] = createSignal<"idle" | "running">("idle")
   const state = options.state ?? path.join(temporary.path, crypto.randomUUID())
   let renderDiff: Page["render"] | undefined
@@ -2067,7 +2214,10 @@ async function renderDiffViewer(
           session: { get: () => ({ ...session, location: sessionLocation() }), status: sessionStatus },
           location: {
             default: () => ({ directory: "/repo/default" }),
-            vcs: { info: () => ({ branch: { current: branch() } }) },
+            vcs: {
+              info: () => provider() && { provider: provider(), branch: { current: branch() } },
+              sync: async () => setProvider(await options.sync!()),
+            },
           },
         },
         get theme() {
@@ -2180,6 +2330,7 @@ async function renderDiffViewer(
     setSessionLocation,
     setSessionStatus,
     setBranch,
+    setProvider,
     state,
     writes,
     settings: () => stored.info,
