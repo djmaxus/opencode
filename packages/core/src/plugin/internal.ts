@@ -132,6 +132,7 @@ import { WebSearchPlugins } from "./websearch/index.js"
 import { SkillPlugin } from "./skill.js"
 import { McpSkillPlugin } from "./mcp-skill.js"
 import { VcsHgPlugin } from "./vcs/hg.js"
+import { VcsJjPlugin } from "./vcs/jj.js"
 import { ToolInputRepairPlugin } from "./tool-input-repair.js"
 import { OptimizePlugin } from "./optimize.js"
 import { VcsGitPlugin } from "./vcs/git.js"
@@ -239,6 +240,7 @@ const pre = [
   GoalPlugin.Plugin,
   SkillPlugin.Plugin,
   VcsHgPlugin.Plugin,
+  VcsJjPlugin.Plugin,
   ModelsDevPlugin,
   ...ProviderPlugins,
   ...WebSearchPlugins,

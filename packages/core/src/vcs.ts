@@ -139,7 +139,7 @@ const layer = Layer.effect(
               provider: provider.id,
             }
           : { branch: {} }
-        const changed = current.info.branch.current !== next.branch.current
+        const changed = current.info.provider !== next.provider || current.info.branch.current !== next.branch.current
         current.info = next
         return changed
       }).pipe(Semaphore.withPermit(refreshLock))
